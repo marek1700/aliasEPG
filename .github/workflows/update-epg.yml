@@ -1,0 +1,103 @@
+name: Update EPG
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: epg
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v6
+
+      - name: Aktualizacja EPG
+        id: epg
+        run: |
+          set -euo pipefail
+
+          if python3 aktualizuj_epg_asustor.py; then
+            echo "EPG_UPDATE_OK=1" >> "$GITHUB_ENV"
+            echo "Aktualizacja EPG zakonczona powodzeniem."
+          else
+            result=$?
+            echo "EPG_UPDATE_OK=0" >> "$GITHUB_ENV"
+            echo "EPG_UPDATE_ERROR=$result" >> "$GITHUB_ENV"
+            echo "Aktualizacja EPG nieudana. Zachowuje poprzedni pl.xml.gz."
+          fi
+
+      - name: Kontrola poprzedniego EPG
+        run: |
+          set -euo pipefail
+
+          if [ ! -s pl.xml.gz ]; then
+            echo "BLAD: Brak poprawnego pl.xml.gz!"
+            exit 1
+          fi
+
+          gzip -t pl.xml.gz
+
+          python3 - <<'PY'
+          import gzip
+          import xml.etree.ElementTree as ET
+
+          with gzip.open("pl.xml.gz", "rb") as f:
+              root = ET.parse(f).getroot()
+
+          channels = sum(
+              1 for e in root.iter()
+              if e.tag.rsplit("}", 1)[-1] == "channel"
+          )
+
+          programmes = sum(
+              1 for e in root.iter()
+              if e.tag.rsplit("}", 1)[-1] == "programme"
+          )
+
+          if channels == 0 or programmes == 0:
+              raise SystemExit("Niepoprawny XMLTV!")
+
+          print(f"Kontrola OK: {channels} kanalow, {programmes} programow.")
+          PY
+
+      - name: Zapis logu i publikacja
+        run: |
+          set -euo pipefail
+
+          git config user.name "epg-bot"
+          git config user.email "epg-bot@users.noreply.github.com"
+
+          # Zachowanie jednego commita w historii.
+          git checkout --orphan fresh
+
+          # Wszystkie pliki projektu pozostaja w repozytorium.
+          git add -A
+
+          if [ "$EPG_UPDATE_OK" = "1" ]; then
+            MESSAGE="EPG update $(date -u +%F_%H:%M)"
+          else
+            MESSAGE="EPG update FAILED $(date -u +%F_%H:%M)"
+          fi
+
+          git commit -m "$MESSAGE"
+
+          git branch -M fresh main
+
+          git push -qf origin main
+
+          echo "Repozytorium zostalo zaktualizowane."
+
+          # Publikacja logu nie oznacza sukcesu pobierania.
+          if [ "$EPG_UPDATE_OK" != "1" ]; then
+            echo "EPG nie zostalo zaktualizowane."
+            exit "${EPG_UPDATE_ERROR:-1}"
+          fi
